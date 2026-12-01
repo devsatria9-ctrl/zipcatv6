@@ -1,0 +1,1025 @@
+name: Build APK / IPA (Flutter any-version / Gradle / RN / Capacitor / Cordova / Web2APK / iOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID from Bot'
+        required: true
+      userId:
+        description: 'User ID'
+        required: true
+      payload:
+        description: 'Build Payload (JSON)'
+        required: true
+      build_type:
+        description: 'release / debug'
+        required: false
+        default: 'release'
+      platform:
+        description: 'android / ios / auto (auto = baca payload.platform, default android)'
+        required: false
+        default: 'auto'
+
+concurrency:
+  group: build-${{ github.event.inputs.jobId }}
+  cancel-in-progress: false
+
+jobs:
+  # ===========================================================
+  # 0. PREPARE -- tentuin platform (android/ios) + runner-nya.
+  #    iOS WAJIB jalan di macOS, Android di Linux. Job ini cuma
+  #    beberapa detik, tugasnya cuma milih runner buat job build.
+  # ===========================================================
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      platform: ${{ steps.p.outputs.platform }}
+      runner: ${{ steps.p.outputs.runner }}
+    steps:
+      - name: Pick platform
+        id: p
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+          PLATFORM_INPUT: ${{ github.event.inputs.platform }}
+        run: |
+          set -eu
+          printf '%s' "$PAYLOAD" > payload.json
+          P=$(printf '%s' "${PLATFORM_INPUT:-auto}" | tr 'A-Z' 'a-z')
+          if [ -z "$P" ] || [ "$P" = "auto" ]; then
+            P=$(jq -r '.platform // "android"' payload.json 2>/dev/null | tr 'A-Z' 'a-z' || true)
+          fi
+          case "$P" in
+            ios|ipa|iphone) P=ios; R=macos-latest ;;
+            *)              P=android; R=ubuntu-latest ;;
+          esac
+          echo "platform=$P" >> "$GITHUB_OUTPUT"
+          echo "runner=$R"   >> "$GITHUB_OUTPUT"
+          echo "Platform=$P runner=$R"
+
+  build:
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    timeout-minutes: 45
+    env:
+      PLATFORM: ${{ needs.prepare.outputs.platform }}
+      GRADLE_OPTS: >-
+        -Dorg.gradle.daemon=false
+        -Dorg.gradle.parallel=true
+        -Dorg.gradle.caching=true
+        -Dorg.gradle.workers.max=4
+        -Dorg.gradle.jvmargs=-Xmx3g
+      # ABI buat Flutter. arm + arm64 = jalan di HP 32-bit DAN 64-bit.
+      # Mau lebih ngebut & cuma HP 64-bit? ganti jadi: android-arm64
+      TARGET_PLATFORMS: android-arm,android-arm64
+
+    steps:
+      # =========================================================
+      # 1. PARSE PAYLOAD
+      #    Payload di-pass lewat ENV (bukan di-echo di dalam kutip satu) --
+      #    dulu `echo '<payload>'` langsung pecah kalau appName/url ada tanda
+      #    kutip satu (') -> build error aneh yang cuma kejadian ke user tertentu.
+      #
+      #    mode:"zip" -> payload.{zipAssetUrl|url}  = link ZIP project
+      #    mode:"url" -> payload.{url, appName, iconUrl} = bungkus WEBSITE jadi APK
+      #    Opsional di payload:
+      #      buildType      release|debug  (bot ngirim ini; dulu GAK kebaca -> debug selalu jadi release)
+      #      flutterVersion "3.19.6" | "3.19" | "stable"  (paksa versi Flutter)
+      #      javaVersion    "8" | "11" | "17" | "21"      (paksa versi Java)
+      #      flavor         nama flavor Flutter
+      #      platform       android | ios
+      # =========================================================
+      - name: Parse payload
+        env:
+          PAYLOAD: ${{ github.event.inputs.payload }}
+          INPUT_BT: ${{ github.event.inputs.build_type }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAYLOAD" > payload.json
+          jq . payload.json
+
+          MODE=$(jq -r '.mode // empty' payload.json)
+          if [ -z "$MODE" ]; then
+            if jq -e '.appName' payload.json >/dev/null 2>&1; then MODE="url"; else MODE="zip"; fi
+          fi
+          echo "MODE=$MODE" >> "$GITHUB_ENV"
+
+          BT=$(jq -r '.buildType // .build_type // empty' payload.json)
+          [ -z "$BT" ] && BT="${INPUT_BT:-release}"
+          [ "$BT" != "debug" ] && BT=release
+          echo "BT=$BT" >> "$GITHUB_ENV"
+
+          echo "OV_FLUTTER=$(jq -r '.flutterVersion // empty' payload.json)" >> "$GITHUB_ENV"
+          echo "OV_JAVA=$(jq -r '.javaVersion // empty' payload.json)"       >> "$GITHUB_ENV"
+          echo "FLAVOR=$(jq -r '.flavor // empty' payload.json)"             >> "$GITHUB_ENV"
+
+          if [ "$MODE" = "url" ]; then
+            if [ "$PLATFORM" = "ios" ]; then
+              echo "::error::Web2APK cuma support Android. Untuk iOS kirim ZIP project (mode=zip)."
+              exit 1
+            fi
+            WEB_URL=$(jq -r '.url // empty' payload.json)
+            APP_NAME=$(jq -r '.appName // "WebApp"' payload.json)
+            ICON_URL=$(jq -r '.iconUrl // empty' payload.json)
+            if [ -z "$WEB_URL" ]; then
+              echo "::error::mode=url tapi gak ada 'url' website di payload"
+              exit 1
+            fi
+            {
+              echo "WEB_URL=$WEB_URL"
+              echo "APP_NAME=$APP_NAME"
+              echo "ICON_URL=$ICON_URL"
+              echo "FLUTTER_VER=3.38.0"
+              echo "JAVA_VER=17"
+            } >> "$GITHUB_ENV"
+            echo "✅ Mode: Web2APK -> $WEB_URL ($APP_NAME)"
+          else
+            ZIP_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+            if [ -z "$ZIP_URL" ]; then
+              echo "::error::Tidak ada zipAssetUrl / url di payload"
+              exit 1
+            fi
+            echo "ZIP_URL=$ZIP_URL" >> "$GITHUB_ENV"
+            echo "✅ Mode: ZIP project ($PLATFORM, $BT) -> $ZIP_URL"
+          fi
+
+      # =========================================================
+      # 2. DOWNLOAD + EXTRACT ZIP (cuma mode=zip)
+      # =========================================================
+      - name: Download & extract ZIP
+        if: env.MODE == 'zip'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf project_raw project.zip
+          mkdir -p project_raw
+
+          if [[ "$ZIP_URL" == *"api.github.com"* ]]; then
+            curl -fL --retry 3 --retry-delay 5 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip "$ZIP_URL"
+          else
+            curl -fL --retry 3 --retry-delay 5 -o project.zip "$ZIP_URL"
+          fi
+
+          ls -lh project.zip
+          unzip -q project.zip -d project_raw
+          rm -rf project_raw/__MACOSX
+
+          echo "=== Struktur root project_raw ==="
+          find project_raw -maxdepth 3 -type d | head -50
+
+      # =========================================================
+      # 2b. BERSIHIN SAMPAH DARI KOMPUTER USER
+      #     Ini penyebab #1 "di bot lain sukses, di bot gw error":
+      #     - local.properties bawaan Windows (sdk.dir=C:\Users\..., flutter.sdk=C:\...)
+      #     - org.gradle.java.home=C:\Program Files\... di gradle.properties
+      #     - .flutter-plugins / .packages / .dart_tool berisi path Windows
+      #     - node_modules / build / .gradle hasil build di laptop user
+      #     - gradlew berakhiran CRLF (Windows) -> "/bin/sh^M: bad interpreter"
+      # =========================================================
+      - name: Clean user-machine leftovers
+        if: env.MODE == 'zip'
+        run: |
+          set -eu
+          find project_raw -name local.properties -type f -delete 2>/dev/null || true
+          find project_raw \( -name .flutter-plugins -o -name .flutter-plugins-dependencies -o -name .packages \) -type f -delete 2>/dev/null || true
+          find project_raw -type d \( -name .dart_tool -o -name node_modules -o -name .gradle \) -prune -exec rm -rf {} + 2>/dev/null || true
+          find project_raw -type d \( -path '*/android/build' -o -path '*/android/app/build' \) -prune -exec rm -rf {} + 2>/dev/null || true
+          # buang org.gradle.java.home (path JDK di laptop user gak ada di runner)
+          find project_raw -name gradle.properties -type f -exec sed -i.bak '/^[[:space:]]*org\.gradle\.java\.home/d' {} + 2>/dev/null || true
+          find project_raw -name '*.bak' -type f -delete 2>/dev/null || true
+          # gradlew / script shell: CRLF -> LF
+          find project_raw -type f \( -name gradlew -o -name '*.sh' \) -exec sed -i.bak 's/\r$//' {} + 2>/dev/null || true
+          find project_raw -name '*.bak' -type f -delete 2>/dev/null || true
+          echo "✅ bersih"
+
+      # =========================================================
+      # 3. ANALYZE PROJECT (mode=zip)
+      #    Tentuin: jenis project, versi Flutter, versi Java, versi Node.
+      #    Sumber versi Flutter (urutan):
+      #      payload.flutterVersion > .fvmrc / fvm_config.json / .tool-versions
+      #      > batas bawah SDK di pubspec.lock + pubspec.yaml (Dart & Flutter),
+      #        dipetakan ke seri Flutter yang cocok (3.24.x, 3.19.x, 2.10.x, ...)
+      #    Versi Java diambil dari Gradle wrapper + AGP project itu sendiri
+      #    (AGP 8+ = 17, AGP 7 = 11, Gradle lama = 8/11).
+      # =========================================================
+      - name: Analyze project
+        if: env.MODE == 'zip'
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/analyze.py" <<'PY'
+          import json, os, re, sys
+
+          ROOT = "project_raw"
+          PLATFORM = os.environ.get("PLATFORM", "android")
+          SKIP = {"build", ".dart_tool", ".gradle", "node_modules", ".git", "__MACOSX",
+                  ".pub-cache", "Pods", ".symlinks", ".idea", "Carthage", "DerivedData"}
+
+          def out(k, v):
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write("%s=%s\n" % (k, v))
+              print("  %s=%s" % (k, v))
+
+          def die(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+          def read(p, limit=300000):
+              try:
+                  with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                      return f.read(limit)
+              except Exception:
+                  return ""
+
+          def depth(p):
+              return p.count(os.sep)
+
+          files, xdirs = {}, []
+          for dp, dn, fn in os.walk(ROOT):
+              dn[:] = sorted(d for d in dn if d not in SKIP)
+              for f in fn:
+                  files.setdefault(f, []).append(os.path.join(dp, f))
+              for d in dn:
+                  full = os.path.join(dp, d)
+                  if (d.endswith(".xcodeproj") or d.endswith(".xcworkspace")) and ".xcodeproj" + os.sep not in full:
+                      xdirs.append(full)
+
+          def shallow(lst):
+              return sorted(lst, key=lambda p: (depth(p), p))
+
+          def tup(s):
+              return tuple(int(x) for x in re.findall(r"\d+", s)[:3])
+
+          # ---------- constraint parser ----------
+          def parse_constraint(s):
+              s = (s or "").strip().strip("'\"")
+              lo = up = ex = None
+              m = re.search(r"\^\s*(\d+)\.(\d+)(?:\.(\d+))?", s)
+              if m:
+                  lo = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                  up = (lo[0] + 1, 0, 0)
+              m = re.search(r">=\s*(\d+)\.(\d+)(?:\.(\d+))?", s)
+              if m:
+                  lo = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+              m = re.search(r"<\s*=?\s*(\d+)\.(\d+)(?:\.(\d+))?", s)
+              if m:
+                  up = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+              if lo is None and up is None and re.fullmatch(r"\d+\.\d+(\.\d+)?", s):
+                  ex = tup(s)
+              return lo, up, ex
+
+          def block(text, header):
+              res, inside = {}, False
+              for ln in text.splitlines():
+                  if re.match(r"^%s:\s*$" % re.escape(header), ln):
+                      inside = True
+                      continue
+                  if inside:
+                      if ln.strip() == "" or ln.lstrip().startswith("#"):
+                          continue
+                      if not ln.startswith((" ", "\t")):
+                          break
+                      m = re.match(r"^\s+([A-Za-z_]+):\s*(.*?)\s*(#.*)?$", ln)
+                      if m:
+                          res[m.group(1)] = m.group(2)
+              return res
+
+          # Dart minor -> seri Flutter stable yang bawa Dart itu
+          D2F = {(2,12):"2.0",(2,13):"2.2",(2,14):"2.5",(2,15):"2.8",(2,16):"2.10",
+                 (2,17):"3.0",(2,18):"3.3",(2,19):"3.7",(3,0):"3.10",(3,1):"3.13",
+                 (3,2):"3.16",(3,3):"3.19",(3,4):"3.22",(3,5):"3.24",(3,6):"3.27",
+                 (3,7):"3.29",(3,8):"3.32",(3,9):"3.35",(3,10):"3.38"}
+
+          def series_from_dart(lo):
+              k = (lo[0], lo[1])
+              if k > max(D2F):
+                  return (99, 0)          # lebih baru dari tabel -> pakai stable terbaru
+              if k < (2, 12):
+                  return (3, 7)           # project non-null-safety -> Dart 2.19 (Flutter 3.7) masih support
+              best = max(x for x in D2F if x <= k)
+              a, b = D2F[best].split(".")
+              return (int(a), int(b))
+
+          def norm_version(v):
+              v = (v or "").strip().lstrip("v")
+              v = re.sub(r"@.*$", "", v)
+              v = re.sub(r"-(stable|beta|dev|master)$", "", v)
+              if v == "":
+                  return None
+              if v in ("any", "stable", "latest"):
+                  return "any"
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+\d+)?", v)
+              if m:
+                  return "%s.%s.%s" % m.groups()
+              m = re.fullmatch(r"(\d+)\.(\d+)(?:\.x)?", v)
+              if m:
+                  return "%s.%s.x" % m.groups()
+              return None
+
+          def pick_flutter_version(pdir):
+              src = "default"
+              ov = norm_version(os.environ.get("OV_FLUTTER", ""))
+              if ov:
+                  return ov, "payload.flutterVersion"
+              # fvm / asdf
+              for base in (pdir, os.path.dirname(pdir)):
+                  t = read(os.path.join(base, ".fvmrc"))
+                  if t:
+                      try:
+                          v = norm_version(json.loads(t).get("flutter", ""))
+                          if v:
+                              return v, ".fvmrc"
+                      except Exception:
+                          pass
+                  t = read(os.path.join(base, ".fvm", "fvm_config.json"))
+                  if t:
+                      try:
+                          v = norm_version(json.loads(t).get("flutterSdkVersion", ""))
+                          if v:
+                              return v, ".fvm/fvm_config.json"
+                      except Exception:
+                          pass
+                  m = re.search(r"^flutter\s+(\S+)", read(os.path.join(base, ".tool-versions")), re.M)
+                  if m:
+                      v = norm_version(m.group(1))
+                      if v:
+                          return v, ".tool-versions"
+              cands, caps, why = [], [], []
+              for fname, header in (("pubspec.lock", "sdks"), ("pubspec.yaml", "environment")):
+                  t = read(os.path.join(pdir, fname))
+                  if not t:
+                      continue
+                  env = block(t, header)
+                  d = env.get("sdk") or env.get("dart")
+                  f = env.get("flutter")
+                  if d:
+                      lo, up, ex = parse_constraint(d)
+                      lo = lo or ex
+                      if lo:
+                          cands.append(series_from_dart(lo)); why.append("%s dart %s" % (fname, d))
+                      if up:
+                          caps.append(up)
+                  if f:
+                      lo, up, ex = parse_constraint(f)
+                      lo = lo or ex
+                      if lo:
+                          cands.append((lo[0], lo[1])); why.append("%s flutter %s" % (fname, f))
+              if not cands:
+                  return "any", "no constraint found -> latest stable"
+              best = max(cands)
+              has_lock = os.path.exists(os.path.join(pdir, "pubspec.lock"))
+              pre_dart3 = bool(caps) and min(caps) <= (3, 0, 0)
+              adir = os.path.join(pdir, "android")
+              declarative = (not os.path.isdir(adir)) or any(
+                  "flutter-plugin-loader" in read(os.path.join(adir, n), 100000)
+                  for n in ("settings.gradle", "settings.gradle.kts"))
+              if pre_dart3:
+                  # Dart 3 nolak constraint "<3.0.0" -> project pra-Dart-3 pakai Flutter 3.7 (Dart 2.19).
+                  # Tanpa pubspec.lock, batas bawah (mis. 2.12) terlalu jadul -> langsung 3.7.
+                  best = min(best, (3, 7)) if has_lock else (3, 7)
+                  why.append("pra-Dart-3 (<3.0.0) -> maks Flutter 3.7")
+              elif not has_lock and declarative:
+                  # Gak ada lock = gak ada versi paket yang dikunci, & Gradle project modern
+                  # (plugin-loader) -> pakai stable terbaru (kode modern gampang pakai API baru).
+                  best = (99, 0)
+                  why.append("tanpa pubspec.lock + Gradle modern -> stable terbaru")
+              if best == (99, 0):
+                  return "any", "; ".join(why)
+              return "%d.%d.x" % best, "; ".join(why)
+
+          # ---------- Gradle / Java ----------
+          def gradle_info(g):
+              gv = None
+              m = re.search(r"gradle-(\d+(?:\.\d+)*)", read(os.path.join(g, "gradle", "wrapper", "gradle-wrapper.properties")))
+              if m:
+                  gv = tup(m.group(1))
+              agp, demand = None, 0
+              scan = []
+              for dp, dn, fn in os.walk(g):
+                  dn[:] = [d for d in dn if d not in SKIP]
+                  if dp[len(g):].count(os.sep) > 2:
+                      dn[:] = []
+                  for f in fn:
+                      if f.endswith((".gradle", ".gradle.kts", ".toml")):
+                          scan.append(os.path.join(dp, f))
+              pats = [r"com\.android\.tools\.build:gradle:(\d+\.\d+(?:\.\d+)?)",
+                      r"com\.android\.(?:application|library)[\"']?\)?\s+version\s+[\"'](\d+\.\d+(?:\.\d+)?)[\"']",
+                      r"^\s*(?:agp|androidGradlePlugin|android-gradle-plugin)\s*=\s*[\"'](\d+\.\d+(?:\.\d+)?)"]
+              for p in scan[:80]:
+                  t = read(p, 200000)
+                  for pat in pats:
+                      for v in re.findall(pat, t, re.M):
+                          if agp is None or tup(v) > agp:
+                              agp = tup(v)
+                  for pat in (r"jvmToolchain\s*\(\s*(\d+)", r"JavaVersion\.VERSION_(\d+)",
+                              r"JavaLanguageVersion\.of\(\s*(\d+)", r"jvmTarget\s*=\s*[\"'](\d+)"):
+                      for v in re.findall(pat, t):
+                          n = int(v)
+                          if 8 <= n <= 25:
+                              demand = max(demand, n)
+              return gv, agp, demand
+
+          def java_choice(gv, agp, demand):
+              j = None
+              if agp:
+                  if agp >= (8, 0):
+                      j = 17
+                  elif gv and gv < (5, 0):
+                      j = 8
+                  else:
+                      j = 11
+              elif gv:
+                  if gv >= (8, 0):
+                      j = 17
+                  elif gv >= (5, 0):
+                      j = 11
+                  else:
+                      j = 8
+              if j is None:
+                  return None
+              if gv and gv >= (9, 0):
+                  j = max(j, 17)
+              if demand:
+                  if demand >= 21 and gv and gv >= (8, 5):
+                      j = 21
+                  elif demand > j:
+                      j = min(demand, 17)
+              return j
+
+          # ---------- detect project type ----------
+          def pick_flutter_dir():
+              c = []
+              for p in files.get("pubspec.yaml", []):
+                  if not re.search(r"^\s+sdk:\s*flutter\s*$", read(p), re.M):
+                      continue
+                  d = os.path.dirname(p)
+                  has_main = os.path.exists(os.path.join(d, "lib", "main.dart"))
+                  has_plat = os.path.isdir(os.path.join(d, "android")) or os.path.isdir(os.path.join(d, "ios"))
+                  c.append((0 if has_main and has_plat else 1 if has_main else 2, depth(p), p))
+              c.sort()
+              return os.path.dirname(c[0][2]) if c else None
+
+          def pick_node():
+              for p in shallow(files.get("package.json", [])):
+                  try:
+                      pj = json.loads(read(p))
+                  except Exception:
+                      continue
+                  deps = {}
+                  deps.update(pj.get("dependencies", {}) or {})
+                  deps.update(pj.get("devDependencies", {}) or {})
+                  d = os.path.dirname(p)
+                  has_android = os.path.isdir(os.path.join(d, "android"))
+                  if "@capacitor/core" in deps:
+                      return "capacitor", d, pj
+                  if "react-native" in deps and ("expo" not in deps or has_android):
+                      return "rn", d, pj
+                  if "expo" in deps and "react-native" in deps:
+                      return "expo", d, pj
+                  if "cordova" in pj or "cordova-android" in deps or "cordova" in deps:
+                      return "cordova", d, pj
+              for p in shallow(files.get("config.xml", [])):
+                  if "<widget" in read(p, 5000):
+                      return "cordova", os.path.dirname(p), {}
+              return None
+
+          def node_version(d, pj):
+              for f in (".nvmrc", ".node-version"):
+                  m = re.search(r"(\d+)", read(os.path.join(d, f), 50))
+                  if m:
+                      return m.group(1)
+              eng = ((pj or {}).get("engines") or {}).get("node", "")
+              m = re.search(r"(\d+)", eng)
+              if m and int(m.group(1)) >= 14:
+                  return m.group(1)
+              return "20"
+
+          ptype, pdir, node_kind, node_ver = None, None, "", "20"
+          java, gradle_root, ios_dir = None, "", ""
+          fl_ver, fl_why = "3.38.0", ""
+
+          fdir = pick_flutter_dir()
+          if fdir:
+              ptype, pdir = "flutter", fdir
+              fl_ver, fl_why = pick_flutter_version(pdir)
+              gv, agp, dem = gradle_info(os.path.join(pdir, "android"))
+              java = java_choice(gv, agp, dem)
+              if java is None:
+                  s = re.match(r"(\d+)\.(\d+)", fl_ver)
+                  java = 11 if (s and (int(s.group(1)), int(s.group(2))) < (3, 10)) else 17
+              gradle_root = os.path.join(pdir, "android")
+              ios_dir = os.path.join(pdir, "ios")
+          else:
+              node = pick_node()
+              if node:
+                  node_kind, pdir, pj = node
+                  node_ver = node_version(pdir, pj)
+                  if node_kind == "cordova":
+                      ptype = "cordova"
+                      java = 17
+                  else:
+                      ptype = "node-gradle"
+                      gradle_root = os.path.join(pdir, "android")
+                      gv, agp, dem = gradle_info(gradle_root)
+                      java = java_choice(gv, agp, dem) or 17
+                      ios_dir = os.path.join(pdir, "ios", "App") if node_kind == "capacitor" else os.path.join(pdir, "ios")
+              else:
+                  gw = shallow(files.get("gradlew", []))
+                  st = shallow(files.get("settings.gradle", []) + files.get("settings.gradle.kts", []))
+                  bg = shallow(files.get("build.gradle", []) + files.get("build.gradle.kts", []))
+                  bg = [p for p in bg if "com.android" in read(p, 100000) or "android {" in read(p, 100000)]
+                  if gw:
+                      ptype, pdir = "gradle", os.path.dirname(gw[0])
+                  elif st:
+                      ptype, pdir = "gradle", os.path.dirname(st[0])
+                  elif bg:
+                      ptype, pdir = "gradle", os.path.dirname(bg[0])
+                  if ptype == "gradle":
+                      gradle_root = pdir
+                      gv, agp, dem = gradle_info(gradle_root)
+                      java = java_choice(gv, agp, dem) or 17
+                  xs = shallow([x for x in xdirs])
+                  if xs:
+                      ios_dir = os.path.dirname(xs[0])
+                      if ptype is None:
+                          ptype, pdir = "xcode", ios_dir
+
+          if ptype is None:
+              die("Project tidak dikenali (bukan Flutter / Gradle / React Native / Capacitor / Cordova / Xcode).")
+
+          if os.environ.get("OV_JAVA", "").strip().isdigit():
+              java = int(os.environ["OV_JAVA"].strip())
+
+          if PLATFORM == "ios" and ptype in ("gradle", "cordova"):
+              die("Project ini cuma Android (gak ada project iOS/Xcode). Build iOS butuh Flutter / React Native / Capacitor / project Xcode.")
+
+          print("== Hasil analisa ==")
+          out("PROJ_TYPE", ptype)
+          out("PROJ_DIR", pdir)
+          out("GRADLE_ROOT", gradle_root)
+          out("IOS_DIR", ios_dir)
+          out("NODE_KIND", node_kind)
+          out("NODE_VER", node_ver)
+          out("JAVA_VER", java or 17)
+          out("FLUTTER_VER", fl_ver)
+          print("  (versi Flutter dipilih dari: %s)" % (fl_why or "-"))
+          PY
+          python3 "$RUNNER_TEMP/analyze.py"
+
+      # =========================================================
+      # 4. JAVA (versi hasil analisa) + FLUTTER (versi hasil analisa) + NODE
+      #    Flutter di-install selalu: mode=url butuh buat generate project,
+      #    dan Flutter project butuh versi yang cocok sama source user.
+      # =========================================================
+      - name: Setup Java
+        if: env.PLATFORM == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VER }}
+
+      - name: Setup Flutter
+        if: env.MODE == 'url' || env.PROJ_TYPE == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VER }}
+          channel: stable
+          cache: true
+
+      - name: Setup Node
+        if: env.PROJ_TYPE == 'node-gradle' || env.PROJ_TYPE == 'cordova'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VER }}
+
+      - name: Accept Android SDK licenses
+        if: env.PLATFORM == 'android'
+        run: |
+          SDKM="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            echo "✅ lisensi Android SDK diterima"
+          else
+            echo "ℹ️ sdkmanager gak ketemu, dilewati"
+          fi
+
+      # =========================================================
+      # 5. CACHES
+      # =========================================================
+      - name: Cache pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ env.FLUTTER_VER }}-${{ hashFiles('project_raw/**/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-${{ env.FLUTTER_VER }}-
+
+      - name: Cache Gradle
+        if: env.PLATFORM == 'android'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-j${{ env.JAVA_VER }}-${{ hashFiles('project_raw/**/*.gradle*', 'project_raw/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-j${{ env.JAVA_VER }}-
+
+      # =========================================================
+      # 6. GENERATE PROJECT (mode=url -> Flutter WebView dari nol)
+      # =========================================================
+      - name: Generate Web2APK project
+        if: env.MODE == 'url'
+        run: |
+          set -euo pipefail
+          SAFE_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g' | sed -E 's/^[0-9]+/a&/')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="webapp"
+          export APP_NAME WEB_URL
+          DART_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; s=s.replace(chr(92),chr(92)*2).replace(chr(39),chr(92)+chr(39)); sys.stdout.write(s)")
+          XML_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; sys.stdout.write(''.join(c for c in s if c not in '&<>'+chr(34)))")
+          WEB_URL_SAFE=$(python3 -c "import os,sys; sys.stdout.write(os.environ['WEB_URL'].replace(chr(39),'%27'))")
+
+          mkdir -p project_raw
+          cd project_raw
+          echo "🛠️  flutter create $SAFE_NAME ..."
+          flutter create --org com.ziperr --project-name "$SAFE_NAME" --platforms=android --no-pub "$SAFE_NAME" >/dev/null
+          cd "$SAFE_NAME"
+
+          echo "📦 Nambah webview_flutter ..."
+          flutter pub add webview_flutter
+
+          HAS_ICON=false
+          if [ -n "$ICON_URL" ]; then
+            mkdir -p assets
+            if curl -fsSL --max-time 20 "$ICON_URL" -o assets/icon.png && [ -s assets/icon.png ]; then
+              HAS_ICON=true
+              echo "🎨 Icon custom terdeteksi, nambah flutter_launcher_icons ..."
+              flutter pub add dev:flutter_launcher_icons
+              printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' > flutter_launcher_icons.yaml
+            else
+              echo "::warning::Gagal download icon dari $ICON_URL, pakai icon default Flutter."
+            fi
+          fi
+
+          if [ "$HAS_ICON" = "true" ]; then
+            dart run flutter_launcher_icons || echo "::warning::flutter_launcher_icons gagal, lanjut pakai icon default."
+          fi
+
+          # Template Dart di-base64 + disubstitusi python3 (anti masalah quoting shell)
+          export DART_APP_NAME WEB_URL_SAFE
+          echo 'aW1wb3J0ICdwYWNrYWdlOmZsdXR0ZXIvbWF0ZXJpYWwuZGFydCc7CmltcG9ydCAncGFja2FnZTp3ZWJ2aWV3X2ZsdXR0ZXIvd2Vidmlld19mbHV0dGVyLmRhcnQnOwoKdm9pZCBtYWluKCkgPT4gcnVuQXBwKGNvbnN0IFdlYkFwcCgpKTsKCmNsYXNzIFdlYkFwcCBleHRlbmRzIFN0YXRlbGVzc1dpZGdldCB7CiAgY29uc3QgV2ViQXBwKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBXaWRnZXQgYnVpbGQoQnVpbGRDb250ZXh0IGNvbnRleHQpIHsKICAgIHJldHVybiBNYXRlcmlhbEFwcCgKICAgICAgdGl0bGU6ICdfX0RBUlRfQVBQX05BTUVfXycsCiAgICAgIGRlYnVnU2hvd0NoZWNrZWRNb2RlQmFubmVyOiBmYWxzZSwKICAgICAgdGhlbWU6IFRoZW1lRGF0YSh1c2VNYXRlcmlhbDM6IHRydWUpLAogICAgICBob21lOiBjb25zdCBXZWJWaWV3UGFnZSgpLAogICAgKTsKICB9Cn0KCmNsYXNzIFdlYlZpZXdQYWdlIGV4dGVuZHMgU3RhdGVmdWxXaWRnZXQgewogIGNvbnN0IFdlYlZpZXdQYWdlKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBTdGF0ZTxXZWJWaWV3UGFnZT4gY3JlYXRlU3RhdGUoKSA9PiBfV2ViVmlld1BhZ2VTdGF0ZSgpOwp9CgpjbGFzcyBfV2ViVmlld1BhZ2VTdGF0ZSBleHRlbmRzIFN0YXRlPFdlYlZpZXdQYWdlPiB7CiAgbGF0ZSBmaW5hbCBXZWJWaWV3Q29udHJvbGxlciBjb250cm9sbGVyOwoKICBAb3ZlcnJpZGUKICB2b2lkIGluaXRTdGF0ZSgpIHsKICAgIHN1cGVyLmluaXRTdGF0ZSgpOwogICAgY29udHJvbGxlciA9IFdlYlZpZXdDb250cm9sbGVyKCkKICAgICAgLi5zZXRKYXZhU2NyaXB0TW9kZShKYXZhU2NyaXB0TW9kZS51bnJlc3RyaWN0ZWQpCiAgICAgIC4ubG9hZFJlcXVlc3QoVXJpLnBhcnNlKCdfX1dFQl9VUkxfU0FGRV9fJykpOwogIH0KCiAgQG92ZXJyaWRlCiAgV2lkZ2V0IGJ1aWxkKEJ1aWxkQ29udGV4dCBjb250ZXh0KSB7CiAgICByZXR1cm4gU2NhZmZvbGQoCiAgICAgIGJvZHk6IFNhZmVBcmVhKGNoaWxkOiBXZWJWaWV3V2lkZ2V0KGNvbnRyb2xsZXI6IGNvbnRyb2xsZXIpKSwKICAgICk7CiAgfQp9Cg==' | base64 -d > lib/main.dart
+          python3 -c "import os; p='lib/main.dart'; c=open(p).read(); c=c.replace('__DART_APP_NAME__', os.environ['DART_APP_NAME']).replace('__WEB_URL_SAFE__', os.environ['WEB_URL_SAFE']); open(p,'w').write(c)"
+
+          sed -i "s/android:label=\"[^\"]*\"/android:label=\"${XML_APP_NAME}\"/" android/app/src/main/AndroidManifest.xml
+
+          # WAJIB buat WebView: izin INTERNET di manifest utama + cleartext http://
+          python3 -c "p='android/app/src/main/AndroidManifest.xml'; c=open(p).read(); c=c if 'android.permission.INTERNET' in c else c.replace('<application', '<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application', 1); c=c if 'usesCleartextTraffic' in c else c.replace('<application', '<application android:usesCleartextTraffic=\"true\"', 1); open(p,'w').write(c)"
+
+          {
+            echo "PROJ_TYPE=flutter"
+            echo "PROJ_DIR=project_raw/$SAFE_NAME"
+            echo "GRADLE_ROOT=project_raw/$SAFE_NAME/android"
+          } >> "$GITHUB_ENV"
+          echo "✅ Web2APK project di-generate -> project_raw/$SAFE_NAME"
+
+      # =========================================================
+      # 7. TUNE gradle.properties  (Android)
+      #    configureondemand DIBUANG: sering bikin project multi-module /
+      #    Flutter plugin error ("Could not find project ...").
+      # =========================================================
+      - name: Tune gradle.properties
+        if: env.PLATFORM == 'android' && env.PROJ_TYPE != 'cordova'
+        run: |
+          set -euo pipefail
+          GP="${GRADLE_ROOT}/gradle.properties"
+          mkdir -p "$(dirname "$GP")"
+          touch "$GP"
+          sed -i '/org.gradle.jvmargs/d;/org.gradle.parallel/d;/org.gradle.caching/d;/org.gradle.daemon/d;/org.gradle.configureondemand/d;/org.gradle.workers.max/d' "$GP" || true
+          {
+            echo ""
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+            echo "org.gradle.parallel=true"
+            echo "org.gradle.caching=true"
+            echo "org.gradle.daemon=false"
+            echo "org.gradle.workers.max=4"
+          } >> "$GP"
+
+      - name: Speed up Gradle (skip lintVital)
+        if: env.PLATFORM == 'android'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle/init.d"
+          echo 'Ly8gSW5pdCBzY3JpcHQgR3JhZGxlOiBtYXRpaW4gbGludFZpdGFsKiAoY2VrIGxpbnQgb3RvbWF0aXMgZGkgYXNzZW1ibGVSZWxlYXNlKS4KLy8gR2FrIG5nYXJ1aCBrZSBpc2kgQVBLLCBjdW1hIG5hbWJhaCB3YWt0dSBidWlsZC4KYWxscHJvamVjdHMgewogICAgdGFza3MuY29uZmlndXJlRWFjaCB7IHRhc2sgLT4KICAgICAgICBpZiAodGFzay5uYW1lLnN0YXJ0c1dpdGgoJ2xpbnRWaXRhbCcpKSB7CiAgICAgICAgICAgIHRhc2suZW5hYmxlZCA9IGZhbHNlCiAgICAgICAgfQogICAgfQp9Cg==' | base64 -d > "$HOME/.gradle/init.d/fastbuild.gradle"
+          echo "✅ init script terpasang"
+
+      - name: Use preinstalled NDK (skip download)
+        if: env.MODE == 'url'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_VER=$(ls -1 "$SDK/ndk" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_VER" ]; then
+            echo "ℹ️ Gak ada NDK preinstalled di $SDK/ndk -- biarin Gradle download."
+            exit 0
+          fi
+          for f in android/app/build.gradle.kts android/app/build.gradle; do
+            if [ -f "$f" ] && grep -qE 'ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion' "$f"; then
+              sed -i -E 's/ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion/ndkVersion = "'"$NDK_VER"'"/' "$f"
+              echo "✅ $f -> ndkVersion = $NDK_VER (preinstalled)"
+              exit 0
+            fi
+          done
+          echo "ℹ️ Baris 'ndkVersion = flutter.ndkVersion' gak ketemu -- dilewati."
+
+      # =========================================================
+      # 8a. BUILD FLUTTER APK
+      #     Flag --no-shrink / --no-tree-shake-icons CUMA dipasang kalau
+      #     versi Flutter-nya kenal (Flutter lama bakal error "Could not find
+      #     an option named ...").
+      #     Kalau folder android/ gak ada di ZIP, di-generate otomatis.
+      # =========================================================
+      - name: Build Flutter APK
+        if: env.PLATFORM == 'android' && env.PROJ_TYPE == 'flutter'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          set -euo pipefail
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          flutter --version
+
+          if [ "$MODE" != "url" ]; then
+            if [ ! -d android ]; then
+              echo "⚠️ Folder android/ gak ada di ZIP -> generate otomatis"
+              PNAME=$(grep -m1 -E '^name:' pubspec.yaml | sed -E 's/^name:[[:space:]]*//;s/[[:space:]#].*$//' | tr -d "\"'")
+              flutter create . --platforms=android --project-name "${PNAME:-app}" --org com.example --no-pub
+            fi
+            flutter pub get
+          fi
+
+          HELP=$(flutter build apk -h 2>&1 || true)
+          FLAGS=""
+          case "$HELP" in *tree-shake-icons*) FLAGS="$FLAGS --no-tree-shake-icons" ;; esac
+          case "$HELP" in *"[no-]shrink"*)    FLAGS="$FLAGS --no-shrink" ;; esac
+          if [ -n "${FLAVOR:-}" ]; then FLAGS="$FLAGS --flavor $FLAVOR"; fi
+
+          echo "▶ flutter build apk --$BT --target-platform=$TARGET_PLATFORMS $FLAGS --no-pub"
+          # shellcheck disable=SC2086
+          flutter build apk --$BT --target-platform=$TARGET_PLATFORMS $FLAGS --no-pub 2>&1 | tee build.log
+
+      # =========================================================
+      # 8b. PREP PROJECT NODE (React Native / Expo / Capacitor / Ionic)
+      # =========================================================
+      - name: Prepare Node project (npm + sync)
+        if: env.PLATFORM == 'android' && env.PROJ_TYPE == 'node-gradle'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          set -euo pipefail
+          echo "Node $(node -v) / kind=$NODE_KIND"
+          if   [ -f pnpm-lock.yaml ];    then npm i -g pnpm >/dev/null 2>&1; pnpm install --frozen-lockfile || pnpm install
+          elif [ -f yarn.lock ];         then yarn install --frozen-lockfile || yarn install
+          elif [ -f package-lock.json ]; then npm ci || npm install --legacy-peer-deps
+          else npm install --legacy-peer-deps; fi
+
+          case "$NODE_KIND" in
+            capacitor)
+              npm run build --if-present
+              [ -d android ] || npx cap add android
+              npx cap sync android
+              ;;
+            expo)
+              [ -d android ] || npx expo prebuild --platform android --no-install
+              ;;
+          esac
+          [ -d android ] || { echo "::error::Folder android/ gak ada dan gak bisa di-generate."; exit 1; }
+
+      # =========================================================
+      # 8c. BUILD GRADLE (native Java/Kotlin, RN, Capacitor)
+      #     Gak ada lagi -Pandroid.injected.build.abi -- flag itu bentrok sama
+      #     project yang punya `splits { abi }` / abiFilters sendiri.
+      # =========================================================
+      - name: Build Gradle APK
+        if: env.PLATFORM == 'android' && (env.PROJ_TYPE == 'gradle' || env.PROJ_TYPE == 'node-gradle')
+        working-directory: ${{ env.GRADLE_ROOT }}
+        run: |
+          set -euo pipefail
+          if [ "$BT" = "debug" ]; then TASK="assembleDebug"; else TASK="assembleRelease"; fi
+
+          if [ -f gradlew ]; then
+            sed -i 's/\r$//' gradlew || true
+            chmod +x gradlew
+            CMD="./gradlew"
+            echo "✅ Pakai gradle wrapper"
+          else
+            echo "⚠️ gradlew tidak ada, generate wrapper dulu"
+            gradle wrapper --gradle-version 8.7 || true
+            if [ -f gradlew ]; then chmod +x gradlew; CMD="./gradlew"; else CMD="gradle"; fi
+          fi
+
+          echo "▶ $CMD $TASK"
+          $CMD "$TASK" --parallel --build-cache 2>&1 | tee build.log
+
+      # =========================================================
+      # 8d. BUILD CORDOVA
+      # =========================================================
+      - name: Build Cordova APK
+        if: env.PLATFORM == 'android' && env.PROJ_TYPE == 'cordova'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          set -euo pipefail
+          npm i -g cordova >/dev/null 2>&1
+          if [ -f package.json ]; then npm install --legacy-peer-deps; fi
+          [ -d platforms/android ] || cordova platform add android
+          echo "▶ cordova build android --$BT"
+          cordova build android --$BT 2>&1 | tee build.log
+
+      # =========================================================
+      # 9. DEBUG kalau gagal
+      # =========================================================
+      - name: Debug - scan all APK
+        if: failure() && env.PLATFORM == 'android'
+        run: |
+          echo "=== SEMUA APK di project_raw ==="
+          find project_raw -type f -name "*.apk" -exec ls -lh {} \; 2>/dev/null || echo "TIDAK ADA APK"
+
+      # =========================================================
+      # 10. LOCATE APK
+      #     Flutter: baca baris resmi "Built ...apk" dari build.log.
+      #     Lainnya: cari di outputs/apk, buang androidTest/intermediates,
+      #     utamakan folder sesuai BT (release/debug) & yang "universal",
+      #     lalu ambil yang paling gede (bukan sembarang `head -n 1`).
+      # =========================================================
+      - name: Locate APK
+        if: env.PLATFORM == 'android'
+        run: |
+          set -eu
+          APK=""
+
+          if [ "$PROJ_TYPE" = "flutter" ] && [ -f "$PROJ_DIR/build.log" ]; then
+            REL=$(grep -oE 'Built [^ ]+\.apk' "$PROJ_DIR/build.log" | tail -n1 | sed -E 's/^Built //' || true)
+            if [ -n "$REL" ] && [ -f "$PROJ_DIR/$REL" ]; then
+              APK="$PROJ_DIR/$REL"
+              echo "✅ APK dari build.log (path resmi Flutter): $APK"
+            fi
+          fi
+
+          if [ -z "$APK" ]; then
+            SEARCH="$PROJ_DIR"
+            [ -n "${GRADLE_ROOT:-}" ] && [ -d "$GRADLE_ROOT" ] && SEARCH="$GRADLE_ROOT"
+            [ "$PROJ_TYPE" = "cordova" ] && SEARCH="$PROJ_DIR/platforms/android"
+            ALL=$(find "$SEARCH" -type f -name '*.apk' \
+                    -not -path '*androidTest*' -not -path '*/intermediates/*' \
+                    -not -path '*/tmp/*' -not -path '*/.gradle/*' \
+                    -printf '%s\t%p\n' 2>/dev/null | sort -rn | cut -f2- || true)
+            echo "Kandidat APK:"; echo "$ALL"
+            APK=$(printf '%s\n' "$ALL" | grep -iE "universal" | grep -E "/$BT/|-$BT" | head -n1 || true)
+            [ -z "$APK" ] && APK=$(printf '%s\n' "$ALL" | grep -E "/$BT/|-$BT" | head -n1 || true)
+            [ -z "$APK" ] && APK=$(printf '%s\n' "$ALL" | head -n1 || true)
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK tidak ditemukan setelah build."
+            tail -100 "$PROJ_DIR/build.log" 2>/dev/null || tail -100 "$GRADLE_ROOT/build.log" 2>/dev/null || true
+            exit 1
+          fi
+
+          SIZE=$(stat -c%s "$APK" 2>/dev/null || echo 0)
+          echo "✅ APK: $APK ($SIZE bytes)"
+          if [ "$SIZE" -lt 1000 ]; then echo "::error::APK terlalu kecil, kemungkinan corrupt."; exit 1; fi
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+      # =========================================================
+      # 11. PASTIIN APK TER-SIGN
+      #     assembleRelease project native/RN/Capacitor/Cordova tanpa signing
+      #     config menghasilkan app-release-UNSIGNED.apk -> gak bisa di-install
+      #     di HP. Kalau belum ter-sign, di-zipalign + sign pakai debug key.
+      #     (APK Flutter sudah ter-sign debug key oleh template -> dilewati.)
+      # =========================================================
+      - name: Ensure APK is signed
+        if: env.PLATFORM == 'android'
+        run: |
+          set -eu
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BTD=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n1)
+          APKSIGNER="$BTD/apksigner"; ZIPALIGN="$BTD/zipalign"
+          mkdir -p out
+          if [ -x "$APKSIGNER" ] && "$APKSIGNER" verify "$APK_PATH" >/dev/null 2>&1; then
+            cp "$APK_PATH" out/app.apk
+            echo "✅ APK sudah ter-sign"
+          else
+            echo "⚠️ APK belum ter-sign -> sign pakai debug keystore"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/debug.keystore" -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+            "$ZIPALIGN" -f -p 4 "$APK_PATH" "$RUNNER_TEMP/aligned.apk"
+            "$APKSIGNER" sign --ks "$RUNNER_TEMP/debug.keystore" --ks-pass pass:android --key-pass pass:android \
+              --out out/app.apk "$RUNNER_TEMP/aligned.apk"
+            "$APKSIGNER" verify out/app.apk
+            echo "✅ APK ter-sign (debug key)"
+          fi
+          ls -lh out/app.apk
+          echo "ARTIFACT_PATH=out/app.apk" >> "$GITHUB_ENV"
+
+      # =========================================================
+      # iOS (macOS runner) -- hasil: .ipa UNSIGNED
+      #   Gak ada sertifikat/provisioning Apple di sini, jadi IPA-nya belum
+      #   ter-sign. Harus di-sign ulang user (Sideloadly / AltStore / ESign /
+      #   TrollStore) sebelum bisa di-install di iPhone.
+      # =========================================================
+      - name: Build iOS IPA (unsigned)
+        if: env.PLATFORM == 'ios'
+        working-directory: ${{ env.PROJ_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          if [ "$BT" = "debug" ]; then CONF=Debug; else CONF=Release; fi
+          APP=""
+
+          if [ "$PROJ_TYPE" = "flutter" ]; then
+            flutter config --no-analytics >/dev/null 2>&1 || true
+            if [ ! -d ios ]; then
+              echo "⚠️ Folder ios/ gak ada di ZIP -> generate otomatis"
+              PNAME=$(grep -m1 -E '^name:' pubspec.yaml | sed -E 's/^name:[[:space:]]*//;s/[[:space:]#].*$//' | tr -d "\"'")
+              flutter create . --platforms=ios --project-name "${PNAME:-app}" --org com.example --no-pub
+            fi
+            flutter pub get
+            FLAGS=""
+            if [ -n "${FLAVOR:-}" ]; then FLAGS="--flavor $FLAVOR"; fi
+            # shellcheck disable=SC2086
+            flutter build ios --$BT --no-codesign $FLAGS --no-pub 2>&1 | tee build.log
+            APP=$(ls -d build/ios/iphoneos/*.app 2>/dev/null | head -n1 || true)
+          else
+            if [ "$PROJ_TYPE" = "node-gradle" ]; then
+              if   [ -f yarn.lock ];         then yarn install --frozen-lockfile || yarn install
+              elif [ -f package-lock.json ]; then npm ci || npm install --legacy-peer-deps
+              else npm install --legacy-peer-deps; fi
+              if [ "$NODE_KIND" = "capacitor" ]; then
+                npm run build --if-present
+                [ -d ios ] || npx cap add ios
+                npx cap sync ios
+              fi
+            fi
+            cd "$GITHUB_WORKSPACE/${IOS_DIR}"
+            if [ -f Podfile ]; then pod install; fi
+            WS=$(ls -d *.xcworkspace 2>/dev/null | head -n1 || true)
+            PRJ=$(ls -d *.xcodeproj 2>/dev/null | head -n1 || true)
+            if [ -n "$WS" ]; then TARGET=(-workspace "$WS"); elif [ -n "$PRJ" ]; then TARGET=(-project "$PRJ"); else echo "::error::Gak ada .xcworkspace / .xcodeproj"; exit 1; fi
+            SCHEME=$(xcodebuild -list -json "${TARGET[@]}" 2>/dev/null | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin); d=d.get('workspace') or d.get('project') or {}
+          s=[x for x in d.get('schemes',[]) if 'Pods' not in x and 'Test' not in x]
+          print(s[0] if s else '')")
+            [ -z "$SCHEME" ] && { echo "::error::Scheme Xcode gak ketemu"; exit 1; }
+            echo "▶ scheme=$SCHEME conf=$CONF"
+            xcodebuild "${TARGET[@]}" -scheme "$SCHEME" -configuration "$CONF" -sdk iphoneos \
+              -derivedDataPath "$PWD/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build 2>&1 | tee build.log
+            APP=$(find dd/Build/Products -maxdepth 2 -name '*.app' -path '*iphoneos*' 2>/dev/null | head -n1 || true)
+          fi
+
+          [ -z "$APP" ] && { echo "::error::Runner.app gak ditemukan setelah build"; exit 1; }
+          echo "✅ App bundle: $APP"
+          T=$(mktemp -d)
+          mkdir "$T/Payload"
+          cp -R "$APP" "$T/Payload/"
+          (cd "$T" && zip -qry app.ipa Payload)
+          cp "$T/app.ipa" "$GITHUB_WORKSPACE/out/app.ipa"
+          ls -lh "$GITHUB_WORKSPACE/out/app.ipa"
+          echo "ARTIFACT_PATH=out/app.ipa" >> "$GITHUB_ENV"
+
+      # =========================================================
+      # 12. UPLOAD
+      #     Android -> apk-<jobId> (nama sama kayak dulu, bot gak perlu diubah)
+      #     iOS     -> ipa-<jobId>
+      # =========================================================
+      - name: Upload APK artifact
+        if: env.PLATFORM == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.ARTIFACT_PATH }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload IPA artifact
+        if: env.PLATFORM == 'ios'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-${{ github.event.inputs.jobId }}
+          path: ${{ env.ARTIFACT_PATH }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.event.inputs.jobId }}
+          path: |
+            ${{ env.PROJ_DIR }}/build.log
+            ${{ env.GRADLE_ROOT }}/build.log
+          if-no-files-found: ignore
+          retention-days: 1
